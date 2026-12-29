@@ -1006,6 +1006,7 @@ unsafe fn detail(c: &Canvas, app: &App) {
         bottom_px,
     );
     let scroll = app.bar.card_scroll;
+    let memory_mode = app.config.memory_percent;
     for (server_index, geo) in app.bar.layout.iter().enumerate() {
         let Some(host) = app.config.hosts.get(server_index) else {
             continue;
@@ -1087,25 +1088,44 @@ unsafe fn detail(c: &Canvas, app: &App) {
             );
             c.text(
                 &gpu.name,
-                BoxRect(82, y + 9, 210, 22),
+                BoxRect(
+                    if memory_mode { 78 } else { 82 },
+                    y + 9,
+                    if memory_mode { 130 } else { 210 },
+                    22,
+                ),
                 INK,
                 c.bold,
                 row | DT_END_ELLIPSIS,
             );
-            let accent = if is_error {
-                GREY
+            let value = if memory_mode {
+                gpu.memory_percent()
             } else {
-                load_color(gpu.utilization)
+                gpu.utilization
             };
+            let accent = if is_error { GREY } else { load_color(value) };
+            if memory_mode {
+                let other = match gpu.utilization {
+                    Some(u) => format!("利用率 {u}%"),
+                    None => "利用率 —".into(),
+                };
+                c.text(
+                    &other,
+                    BoxRect(210, y + 12, 86, 19),
+                    GREY,
+                    c.title,
+                    row | DT_RIGHT,
+                );
+            }
             c.text(
-                &percent(gpu.utilization),
+                &percent(value),
                 BoxRect(298, y + 9, 66, 22),
                 INK,
                 c.bold,
                 row | DT_RIGHT,
             );
             c.shape(BoxRect(26, y + 36, 338, 6), 6, LINE, LINE);
-            let filled = (338 * gpu.utilization.unwrap_or(0) as i32 + 50) / 100;
+            let filled = (338 * value.unwrap_or(0) as i32 + 50) / 100;
             if filled > 0 {
                 c.shape(BoxRect(26, y + 36, filled, 6), 6, accent, accent);
             }
