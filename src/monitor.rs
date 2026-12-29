@@ -1,10 +1,14 @@
 use std::{
+    collections::HashMap,
     fs,
     io::{self, BufRead, BufReader, Write},
     os::windows::{io::AsRawHandle, process::CommandExt},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -29,53 +33,90 @@ const END: &str = "__GPU_TRAY_END__";
 const TIMEOUT: Duration = Duration::from_secs(12);
 pub const MIN_SECONDS: u64 = 2;
 pub const MAX_SECONDS: u64 = 300;
+pub const MAX_HOSTS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    pub host: String,
+    pub hosts: Vec<String>,
     pub seconds: u64,
     pub show_all: bool,
+    pub memory_percent: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            host: "LAB_PC_4090-Cloud".into(),
+            hosts: vec!["LAB_PC_4090-Cloud".into()],
             seconds: 5,
             show_all: false,
+            memory_percent: false,
         }
     }
 }
 
-impl Config {
-    pub fn parse(host: &str, seconds: &str) -> Result<Self, &'static str> {
-        let host = host.trim();
-        if host.is_empty()
-            || host.starts_with('-')
-            || host.len() > 120
-            || !host
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b".-_@[]:".contains(&c))
-            || host.matches('@').count() > 1
-            || host.starts_with('@')
-            || host.ends_with('@')
-            || host
-                .split('@')
-                .next_back()
-                .is_some_and(|part| part.starts_with('-'))
-        {
-            return Err("请输入 SSH 别名、主机名或 user@host。");
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && host.len() <= 120
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-_@[]:".contains(&c))
+        && host.matches('@').count() <= 1
+        && !host.starts_with('@')
+        && !host.ends_with('@')
+        && !host
+            .split('@')
+            .next_back()
+            .is_some_and(|part| part.starts_with('-'))
+}
+
+pub fn validate_host_name(input: &str) -> Result<String, &'static str> {
+    let host = input.trim();
+    if !valid_host(host) {
+        return Err("请输入单个有效的 SSH 别名、主机名或 user@host（不含空格或逗号）。");
+    }
+    Ok(host.to_owned())
+}
+
+pub fn parse_hosts(input: &str) -> Result<Vec<String>, &'static str> {
+    let mut hosts: Vec<String> = Vec::new();
+    for item in input
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+    {
+        if !valid_host(item) {
+            return Err("存在无效的主机：请输入 SSH 别名、主机名或 user@host。");
         }
-        let seconds = seconds
-            .trim()
-            .parse()
-            .ok()
-            .filter(|n| (MIN_SECONDS..=MAX_SECONDS).contains(n))
-            .ok_or("刷新间隔须为 2–300 秒的整数。")?;
+        if !hosts.iter().any(|host| host == item) {
+            hosts.push(item.to_owned());
+            if hosts.len() > MAX_HOSTS {
+                return Err("最多支持 16 台 SSH 服务器。");
+            }
+        }
+    }
+    if hosts.is_empty() {
+        return Err("请至少输入一台 SSH 服务器（别名、主机名或 user@host）。");
+    }
+    Ok(hosts)
+}
+
+fn parse_seconds(seconds: &str) -> Result<u64, &'static str> {
+    seconds
+        .trim()
+        .parse()
+        .ok()
+        .filter(|n| (MIN_SECONDS..=MAX_SECONDS).contains(n))
+        .ok_or("刷新间隔须为 2–300 秒的整数。")
+}
+
+impl Config {
+    pub fn parse(hosts: &str, seconds: &str) -> Result<Self, &'static str> {
         Ok(Self {
-            host: host.into(),
+            hosts: parse_hosts(hosts)?,
             show_all: false,
-            seconds,
+            memory_percent: false,
+            seconds: parse_seconds(seconds)?,
         })
     }
 
@@ -95,35 +136,58 @@ impl Config {
     }
     fn from_ini(contents: &str) -> Self {
         let mut show_all = false;
+        let mut memory_percent = false;
+        let mut hosts = None;
         let mut host = None;
         let mut seconds = None;
         for line in contents.lines() {
             match line.split_once('=') {
                 Some(("show_all", value)) => show_all = value == "true",
+                Some(("metric", value)) => memory_percent = value.trim() == "memory",
+                Some(("hosts", value)) => hosts = Some(value),
                 Some(("host", value)) => host = Some(value),
                 Some(("seconds", value)) => seconds = Some(value),
                 _ => {}
             }
         }
-        let mut config = host
-            .zip(seconds)
-            .and_then(|(h, s)| Self::parse(h, s).ok())
-            .unwrap_or_default();
-        config.show_all = show_all;
-        config
+        let fallback = Self::default().hosts;
+        let parsed_hosts = hosts
+            .and_then(|value| parse_hosts(value).ok())
+            .or_else(|| host.and_then(|value| parse_hosts(value).ok()))
+            .unwrap_or(fallback);
+        let parsed_seconds = seconds
+            .and_then(|value| parse_seconds(value).ok())
+            .unwrap_or_else(|| Self::default().seconds);
+        Self {
+            hosts: parsed_hosts,
+            seconds: parsed_seconds,
+            show_all,
+            memory_percent,
+        }
+    }
+
+    fn to_ini(&self) -> String {
+        // Keep writing the legacy `host` key so older builds still start on the first server.
+        let first = self.hosts.first().map(String::as_str).unwrap_or("");
+        format!(
+            "hosts={}\nhost={}\nseconds={}\nshow_all={}\nmetric={}\n",
+            self.hosts.join(","),
+            first,
+            self.seconds,
+            self.show_all,
+            if self.memory_percent {
+                "memory"
+            } else {
+                "util"
+            }
+        )
     }
 
     pub fn save(&self) -> io::Result<()> {
         let path = Self::path();
         fs::create_dir_all(path.parent().expect("settings directory"))?;
         let staging = path.with_extension("tmp");
-        fs::write(
-            &staging,
-            format!(
-                "host={}\nseconds={}\nshow_all={}\n",
-                self.host, self.seconds, self.show_all
-            ),
-        )?;
+        fs::write(&staging, self.to_ini())?;
         fs::rename(staging, path)
     }
 }
@@ -193,6 +257,17 @@ pub struct Gpu {
     pub total_mib: Option<u32>,
     pub temperature: Option<u32>,
     pub watts: Option<f32>,
+}
+
+impl Gpu {
+    pub fn memory_percent(&self) -> Option<u32> {
+        let used = self.used_mib? as u64;
+        let total = self.total_mib? as u64;
+        if total == 0 {
+            return None;
+        }
+        Some(((used * 100 + total / 2) / total).min(100) as u32)
+    }
 }
 
 fn parse_gpus(lines: &[String]) -> Result<Vec<Gpu>, String> {
@@ -414,90 +489,146 @@ fn read_lines(stream: impl io::Read + Send + 'static, discard_when_full: bool) -
 }
 
 pub enum Request {
-    Apply(u64, Config),
+    Apply(Config),
     Refresh,
 }
 
 pub enum Event {
-    Connecting(u64),
-    Sample(u64, Result<Vec<Gpu>, String>),
+    Connecting {
+        host: String,
+    },
+    Sample {
+        host: String,
+        result: Result<Vec<Gpu>, String>,
+    },
 }
 
-pub fn start(notify: impl Fn() + Send + 'static) -> (Sender<Request>, Receiver<Event>) {
+enum WorkerCommand {
+    Configure(u64),
+    Refresh,
+}
+
+pub fn start(notify: impl Fn() + Send + Sync + 'static) -> (Sender<Request>, Receiver<Event>) {
     let (requests, input) = mpsc::channel();
     let (output, events) = mpsc::channel();
+    let notify = Arc::new(notify);
     thread::spawn(move || {
-        let Ok(Request::Apply(mut revision, mut config)) = input.recv() else {
-            return;
-        };
-        let mut session = None;
-        let mut retry_seconds = 0u64;
-        loop {
-            while let Ok(request) = input.try_recv() {
-                apply(
-                    request,
-                    &mut revision,
-                    &mut config,
-                    &mut session,
-                    &mut retry_seconds,
-                );
-            }
-            let started = Instant::now();
-            if session.is_none() {
-                if output.send(Event::Connecting(revision)).is_err() {
-                    break;
+        // One independent worker and SSH session per configured host. Dropping a
+        // worker's sender disconnects its channel and shuts down its SSH process.
+        let mut workers: HashMap<String, Sender<WorkerCommand>> = HashMap::new();
+        while let Ok(request) = input.recv() {
+            match request {
+                Request::Apply(config) => {
+                    workers.retain(|host, _| config.hosts.contains(host));
+                    let seconds = config.seconds;
+                    for host in &config.hosts {
+                        if let Some(sender) = workers.get(host) {
+                            let _ = sender.send(WorkerCommand::Configure(seconds));
+                        } else {
+                            let (sender, receiver) = mpsc::channel();
+                            workers.insert(host.clone(), sender);
+                            let worker_host = host.clone();
+                            let events = output.clone();
+                            let notify = Arc::clone(&notify);
+                            thread::spawn(move || {
+                                run_worker(worker_host, seconds, receiver, events, notify);
+                            });
+                        }
+                    }
                 }
-                notify();
-            }
-            let result = match session.as_mut() {
-                Some(connection) => connection.sample(),
-                None => match Session::connect(&config.host) {
-                    Ok(connection) => session.insert(connection).sample(),
-                    Err(error) => Err(format!("无法启动 Windows OpenSSH。\n{error}")),
-                },
-            };
-            let delay = if result.is_err() {
-                session = None;
-                retry_seconds = (retry_seconds * 2).clamp(5, 60);
-                Duration::from_secs(config.seconds.max(retry_seconds))
-            } else {
-                retry_seconds = 0;
-                Duration::from_secs(config.seconds).saturating_sub(started.elapsed())
-            };
-            if output.send(Event::Sample(revision, result)).is_err() {
-                break;
-            }
-            notify();
-            match input.recv_timeout(delay) {
-                Ok(request) => apply(
-                    request,
-                    &mut revision,
-                    &mut config,
-                    &mut session,
-                    &mut retry_seconds,
-                ),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+                Request::Refresh => {
+                    for sender in workers.values() {
+                        let _ = sender.send(WorkerCommand::Refresh);
+                    }
+                }
             }
         }
     });
     (requests, events)
 }
 
-fn apply(
-    request: Request,
-    revision: &mut u64,
-    config: &mut Config,
-    session: &mut Option<Session>,
-    retry_seconds: &mut u64,
-) {
-    if let Request::Apply(new_revision, new_config) = request {
-        if config.host != new_config.host {
-            *session = None;
+fn apply_worker_command(command: WorkerCommand, seconds: &mut u64, retry_seconds: &mut u64) {
+    match command {
+        WorkerCommand::Configure(value) => {
+            *seconds = value;
+            *retry_seconds = 0;
         }
-        *revision = new_revision;
-        *config = new_config;
-        *retry_seconds = 0;
+        WorkerCommand::Refresh => *retry_seconds = 0,
+    }
+}
+
+fn drain_commands(
+    commands: &Receiver<WorkerCommand>,
+    seconds: &mut u64,
+    retry_seconds: &mut u64,
+) -> bool {
+    loop {
+        match commands.try_recv() {
+            Ok(command) => apply_worker_command(command, seconds, retry_seconds),
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
+fn run_worker(
+    host: String,
+    mut seconds: u64,
+    commands: Receiver<WorkerCommand>,
+    events: Sender<Event>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+) {
+    let mut session: Option<Session> = None;
+    let mut retry_seconds = 0u64;
+    loop {
+        if !drain_commands(&commands, &mut seconds, &mut retry_seconds) {
+            break;
+        }
+        if session.is_none() {
+            if events
+                .send(Event::Connecting { host: host.clone() })
+                .is_err()
+            {
+                break;
+            }
+            notify();
+        }
+        let started = Instant::now();
+        let result = match session.as_mut() {
+            Some(connection) => connection.sample(),
+            None => match Session::connect(&host) {
+                Ok(connection) => session.insert(connection).sample(),
+                Err(error) => Err(format!("无法启动 Windows OpenSSH。\n{error}")),
+            },
+        };
+        let delay = if result.is_err() {
+            session = None;
+            retry_seconds = (retry_seconds * 2).clamp(5, 60);
+            Duration::from_secs(seconds.max(retry_seconds))
+        } else {
+            retry_seconds = 0;
+            Duration::from_secs(seconds).saturating_sub(started.elapsed())
+        };
+        if events
+            .send(Event::Sample {
+                host: host.clone(),
+                result,
+            })
+            .is_err()
+        {
+            break;
+        }
+        notify();
+        match commands.recv_timeout(delay) {
+            Ok(command) => {
+                apply_worker_command(command, &mut seconds, &mut retry_seconds);
+                if !drain_commands(&commands, &mut seconds, &mut retry_seconds) {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
     }
 }
 
@@ -550,23 +681,90 @@ mod tests {
     #[test]
     fn display_mode_supports_existing_settings() {
         let old = Config::from_ini("host=lab\nseconds=7\n");
+        assert_eq!(old.hosts, vec!["lab".to_owned()]);
         assert!(!old.show_all);
         assert_eq!(old.seconds, 7);
         assert!(Config::from_ini("host=lab\nseconds=7\nshow_all=true\n").show_all);
+        assert!(!old.memory_percent);
+        assert_eq!(
+            Config::from_ini("host=lab\nseconds=7\nmetric=memory\n").memory_percent,
+            true
+        );
+        assert_eq!(
+            Config::from_ini("host=lab\nseconds=7\nmetric=util\n").memory_percent,
+            false
+        );
     }
+
+    #[test]
+    fn computes_gpu_memory_percent() {
+        let mut gpu = Gpu {
+            processes: None,
+            index: 0,
+            name: "RTX".into(),
+            utilization: Some(80),
+            used_mib: Some(1024),
+            total_mib: Some(4096),
+            temperature: None,
+            watts: None,
+        };
+        assert_eq!(gpu.memory_percent(), Some(25));
+        gpu.used_mib = Some(2);
+        gpu.total_mib = Some(3);
+        assert_eq!(gpu.memory_percent(), Some(67));
+        gpu.total_mib = Some(0);
+        assert_eq!(gpu.memory_percent(), None);
+        gpu.total_mib = Some(4096);
+        gpu.used_mib = None;
+        assert_eq!(gpu.memory_percent(), None);
+    }
+
+    #[test]
+    fn parses_multiple_hosts_and_roundtrips_ini() {
+        let config =
+            Config::parse("gpu-a, user@gpu-b\ngpu-c;gpu-a", "10").expect("valid host list");
+        assert_eq!(config.hosts, vec!["gpu-a", "user@gpu-b", "gpu-c"]);
+        let restored = Config::from_ini(&config.to_ini());
+        assert_eq!(restored, config);
+        let preferred = Config::from_ini("hosts=a,b\nc=ignored\nhost=old\nseconds=9\n");
+        assert_eq!(preferred.hosts, vec!["a", "b"]);
+        assert_eq!(preferred.seconds, 9);
+    }
+
+    #[test]
+    fn validates_single_host_name() {
+        assert_eq!(validate_host_name(" gpu-lab ").unwrap(), "gpu-lab");
+        assert_eq!(
+            validate_host_name("alice@gpu-lab").unwrap(),
+            "alice@gpu-lab"
+        );
+        assert!(validate_host_name("").is_err());
+        assert!(validate_host_name("gpu-a,gpu-b").is_err());
+        assert!(validate_host_name("gpu a").is_err());
+        assert!(validate_host_name("-oProxyCommand").is_err());
+    }
+
     #[test]
     fn validates_config() {
         assert!(Config::parse("LAB_PC_4090-Cloud", "5").is_ok());
         assert!(Config::parse("user@host", "300").is_ok());
+        assert!(Config::parse("a, b", "5").is_ok());
         assert!(Config::parse("-oProxyCommand", "5").is_err());
-        assert!(Config::parse("host foo", "5").is_err());
+        assert!(Config::parse("a, -oProxyCommand=x", "5").is_err());
+        assert!(Config::parse("a, b c!", "5").is_err());
+        assert!(Config::parse("", "5").is_err());
         assert!(Config::parse("host", "0").is_err());
+        let many = (0..=MAX_HOSTS)
+            .map(|i| format!("gpu{i}"))
+            .collect::<Vec<_>>();
+        assert!(Config::parse(&many.join(","), "5").is_err());
     }
 
     #[test]
     #[ignore = "needs network access and a configured SSH alias"]
     fn live_ssh_reuses_session() {
-        let host = std::env::var("GPU_TRAY_TEST_HOST").unwrap_or_else(|_| Config::default().host);
+        let host = std::env::var("GPU_TRAY_TEST_HOST")
+            .unwrap_or_else(|_| Config::default().hosts[0].clone());
         let mut session = Session::connect(&host).unwrap();
         let first = session.sample().unwrap();
         let second = session.sample().unwrap();

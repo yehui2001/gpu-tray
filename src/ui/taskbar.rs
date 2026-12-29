@@ -1,11 +1,19 @@
 use super::*;
 use std::{fs, path::PathBuf};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::{
+    System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+    UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+};
 
 const ROWS: usize = 3;
+const EXPANDED_ROWS: usize = 10;
 const STRIP: i32 = 148;
+const STRIP_SERVER: i32 = 176;
 const CARD: i32 = 390;
-const HEADER: i32 = 62;
+const HEADER: i32 = 58;
+const SERVER_HEADER: i32 = 50;
+const SERVER_GAP: i32 = 6;
+const MESSAGE_HEIGHT: i32 = 104;
 const ROW_HEIGHT: i32 = 22;
 const GREEN: u32 = rgb(25, 164, 112);
 const ORANGE: u32 = rgb(231, 143, 36);
@@ -15,16 +23,116 @@ fn section_height(rows: usize) -> i32 {
     112 + ROW_HEIGHT * rows as i32
 }
 
-// Share the screen between cards, giving unused rows to the busier card.
-fn visible_rows(mut counts: [usize; 2], budget: usize, show_all: bool) -> [usize; 2] {
-    if !show_all {
-        counts = counts.map(|count| count.min(ROWS));
+fn process_rows(count: usize, show_all: bool) -> usize {
+    count.clamp(1, if show_all { EXPANDED_ROWS } else { ROWS })
+}
+
+fn strip_width(screen_w: i32) -> i32 {
+    STRIP_SERVER.min(screen_w.max(120))
+}
+
+fn resolve_strip_server(hosts: &[String], preferred: Option<&str>) -> Option<usize> {
+    if hosts.is_empty() {
+        return None;
     }
-    let smaller = usize::from(counts[1] < counts[0]);
-    let larger = 1 - smaller;
-    counts[smaller] = counts[smaller].min(budget / 2);
-    counts[larger] = counts[larger].min(budget - counts[smaller]);
-    counts
+    Some(
+        preferred
+            .and_then(|name| hosts.iter().position(|host| host == name))
+            .unwrap_or(0),
+    )
+}
+
+fn step_strip_index(current: usize, len: usize, steps: i32) -> usize {
+    if len == 0 {
+        0
+    } else {
+        (current as i64 + steps as i64).rem_euclid(len as i64) as usize
+    }
+}
+
+fn strip_server_file() -> PathBuf {
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("GpuTray/strip-server")
+}
+
+fn load_strip_server() -> Option<String> {
+    let text = fs::read_to_string(strip_server_file()).ok()?;
+    let host = text.trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_owned())
+    }
+}
+
+fn save_strip_server(value: &Option<String>) {
+    let Some(host) = value else {
+        return;
+    };
+    let file = strip_server_file();
+    if let Some(parent) = file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(file, format!("{host}\n"));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GpuSlot {
+    index: usize,
+    y: i32,
+    height: i32,
+    rows: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServerLayout {
+    header_y: i32,
+    slots: Vec<GpuSlot>,
+    message: Option<(i32, i32)>,
+}
+
+fn card_geometry(blocks: &[Vec<usize>]) -> (Vec<ServerLayout>, i32) {
+    let mut y = HEADER;
+    let mut layouts = Vec::new();
+    for rows in blocks {
+        let header_y = y;
+        y += SERVER_HEADER;
+        let mut slots = Vec::new();
+        let mut message = None;
+        if rows.is_empty() {
+            message = Some((y, MESSAGE_HEIGHT));
+            y += MESSAGE_HEIGHT;
+        } else {
+            for (index, &row_count) in rows.iter().enumerate() {
+                let height = section_height(row_count);
+                slots.push(GpuSlot {
+                    index,
+                    y,
+                    height,
+                    rows: row_count,
+                });
+                y += height;
+            }
+        }
+        y += SERVER_GAP;
+        layouts.push(ServerLayout {
+            header_y,
+            slots,
+            message,
+        });
+    }
+    let bottom = if layouts.is_empty() {
+        HEADER + 120
+    } else {
+        y - SERVER_GAP + 8
+    };
+    (layouts, bottom)
+}
+
+fn short_host_label(host: &str) -> &str {
+    match host.rsplit_once('@').map(|(_, name)| name) {
+        Some(name) if !name.is_empty() => name,
+        _ => host,
+    }
 }
 
 #[cfg(test)]
@@ -39,12 +147,52 @@ mod tests {
     }
 
     #[test]
-    fn fits_processes_to_available_rows() {
-        assert_eq!(visible_rows([7, 5], 22, false), [3, 3]);
-        assert_eq!(visible_rows([7, 5], 22, true), [7, 5]);
-        assert_eq!(visible_rows([60, 2], 15, true), [13, 2]);
-        assert_eq!(visible_rows([1, 32], 8, true), [1, 7]);
-        assert_eq!(visible_rows([5, 0], 5, true), [5, 0]);
+    fn caps_process_rows_per_card() {
+        assert_eq!(process_rows(0, false), 1);
+        assert_eq!(process_rows(7, false), 3);
+        assert_eq!(process_rows(7, true), 7);
+        assert_eq!(process_rows(60, true), 10);
+    }
+
+    #[test]
+    fn stacks_all_servers_in_one_card() {
+        let (layout, height) = card_geometry(&[vec![3, 3], vec![], vec![2]]);
+        assert_eq!(layout.len(), 3);
+        assert_eq!(layout[0].header_y, HEADER);
+        assert!(layout[0].slots[1].y > layout[0].slots[0].y);
+        assert!(layout[1].header_y > layout[0].slots[1].y);
+        assert!(layout[1].message.is_some());
+        assert!(layout[2].slots.len() == 1);
+        assert!(layout[2].header_y + SERVER_HEADER > layout[1].message.unwrap().0);
+        assert_eq!(height, layout[2].slots[0].y + layout[2].slots[0].height + 8);
+    }
+
+    #[test]
+    fn strip_stays_single_server_width() {
+        assert_eq!(strip_width(1920), STRIP_SERVER);
+        assert_eq!(strip_width(1600), STRIP_SERVER);
+        assert_eq!(strip_width(180), STRIP_SERVER);
+    }
+
+    #[test]
+    fn cycles_and_resolves_single_strip_server() {
+        let hosts = vec!["srv-a".to_owned(), "srv-b".to_owned()];
+        assert_eq!(resolve_strip_server(&hosts, None), Some(0));
+        assert_eq!(resolve_strip_server(&hosts, Some("srv-b")), Some(1));
+        // Offline or removed hosts are not special for switching: all configured hosts participate.
+        assert_eq!(resolve_strip_server(&hosts, Some("removed")), Some(0));
+        assert_eq!(resolve_strip_server(&[], Some("srv-b")), None);
+
+        assert_eq!(step_strip_index(1, 2, 1), 0);
+        assert_eq!(step_strip_index(0, 2, -1), 1);
+        assert_eq!(step_strip_index(1, 2, 5), 0);
+        assert_eq!(step_strip_index(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn shortens_user_prefixed_host() {
+        assert_eq!(short_host_label("alice@gpu-lab"), "gpu-lab");
+        assert_eq!(short_host_label("gpu-lab"), "gpu-lab");
     }
 }
 
@@ -69,9 +217,14 @@ pub(super) struct Bar {
     strip: HWND,
     card: HWND,
     offset: i32,
-    offsets: [usize; 2],
+    offsets: HashMap<String, [usize; 2]>,
+    rows: HashMap<String, [usize; 2]>,
+    layout: Vec<ServerLayout>,
+    card_scroll: i32,
+    content_height: i32,
     height: i32,
-    rows: [usize; 2],
+    strip_server: Option<String>,
+    strip_wheel: i32,
     drag: Option<(i32, i32)>,
     tracking: bool,
     dark: bool,
@@ -85,6 +238,27 @@ unsafe fn bounds(hwnd: HWND) -> RECT {
     let mut rect = RECT::default();
     GetWindowRect(hwnd, &mut rect);
     rect
+}
+
+// Read the system theme instead of sampling screen pixels: Start menu / Show desktop
+// animations briefly change taskbar pixel colors and would flip the pill back and forth.
+fn taskbar_dark_theme() -> bool {
+    unsafe {
+        let mut value: u32 = 0;
+        let mut size = size_of::<u32>() as u32;
+        let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let name = wide("SystemUsesLightTheme");
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        );
+        status != 0 || value == 0
+    }
 }
 
 unsafe fn popup(name: &str, layered: bool) -> HWND {
@@ -134,13 +308,23 @@ impl Bar {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(478),
-            offsets: [0; 2],
-            height: HEADER + 118,
-            rows: [1; 2],
+            offsets: HashMap::new(),
+            rows: HashMap::new(),
+            layout: Vec::new(),
+            card_scroll: 0,
+            content_height: HEADER + 120,
+            height: HEADER + 120,
+            strip_server: load_strip_server(),
+            strip_wheel: 0,
             drag: None,
             tracking: false,
             dark: false,
         }
+    }
+
+    pub(super) fn reset_browse(&mut self) {
+        self.offsets.clear();
+        self.card_scroll = 0;
     }
 
     pub(super) unsafe fn refresh(&self) {
@@ -161,70 +345,16 @@ impl Bar {
 
     pub(super) unsafe fn position(&mut self) {
         let shell = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
-        let rect = bounds(shell);
-        let dpi = GetDpiForWindow(shell).max(96);
-        let width = scale(STRIP, dpi);
-        let height = rect.bottom - rect.top;
-        let mut monitor = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(
-            MonitorFromWindow(shell, MONITOR_DEFAULTTOPRIMARY),
-            &mut monitor,
-        );
-        let screen = monitor.rcMonitor;
-        let front = GetForegroundWindow();
-        let active = bounds(front);
-        let fullscreen = front != shell
-            && front != GetShellWindow()
-            && active.left <= screen.left
-            && active.right >= screen.right
-            && active.top <= screen.top
-            && active.bottom >= screen.bottom
-            && GetWindowLongW(front, GWL_STYLE) as u32 & WS_CAPTION == 0;
-        if shell.is_null()
-            || IsWindowVisible(shell) == 0
-            || fullscreen
-            || height < scale(16, dpi)
-            || height > scale(105, dpi)
-            || rect.bottom <= screen.top + 3
-            || rect.top >= screen.bottom - 3
-            || rect.right - rect.left < width
-        {
+        if shell.is_null() {
             ShowWindow(self.strip, SW_HIDE);
             self.dismiss();
             return;
         }
-        let x = (rect.right - scale(self.offset.clamp(STRIP, 20000), dpi))
-            .clamp(rect.left, rect.right - width);
-        let dc = GetDC(null_mut());
-        let sample = GetPixel(dc, x + 2, rect.top + 3);
-        ReleaseDC(null_mut(), dc);
-        let dark = (sample & 255) + ((sample >> 8) & 255) + ((sample >> 16) & 255) < 375;
-        let old = bounds(self.strip);
-        if dark != self.dark || old.right == old.left {
-            self.dark = dark;
-            SetLayeredWindowAttributes(self.strip, self.key(), 235, LWA_COLORKEY | LWA_ALPHA);
-            InvalidateRect(self.strip, null(), 0);
-        }
-        if old.left != x
-            || old.top != rect.top
-            || old.right != x + width
-            || old.bottom != rect.bottom
-            || IsWindowVisible(self.strip) == 0
-        {
-            SetWindowPos(
-                self.strip,
-                HWND_TOPMOST,
-                x,
-                rect.top,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            self.dismiss();
-        } else if IsWindowVisible(self.card) == 0 {
+        // Owning the popup by the taskbar keeps it anchored above Shell_TrayWnd without
+        // fighting Start menu or Show desktop z-order animations.
+        if GetWindowLongPtrW(self.strip, GWLP_HWNDPARENT) != shell as isize {
+            SetWindowLongPtrW(self.strip, GWLP_HWNDPARENT, shell as isize);
+            // One-time placement right above the taskbar after binding ownership.
             SetWindowPos(
                 self.strip,
                 HWND_TOPMOST,
@@ -235,10 +365,80 @@ impl Bar {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
+        let rect = bounds(shell);
+        let dpi = GetDpiForWindow(shell).max(96);
+        let height = rect.bottom - rect.top;
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(
+            MonitorFromWindow(shell, MONITOR_DEFAULTTOPRIMARY),
+            &mut monitor,
+        );
+        let screen = monitor.rcMonitor;
+        let screen_w = (screen.right - screen.left) * 96 / dpi as i32;
+        let width_logical = strip_width(screen_w);
+        let width = scale(width_logical, dpi);
+        let front = GetForegroundWindow();
+        let active = bounds(front);
+        let fullscreen = front != shell
+            && front != GetShellWindow()
+            && active.left <= screen.left
+            && active.right >= screen.right
+            && active.top <= screen.top
+            && active.bottom >= screen.bottom
+            && GetWindowLongW(front, GWL_STYLE) as u32 & WS_CAPTION == 0;
+        if IsWindowVisible(shell) == 0
+            || fullscreen
+            || height < scale(16, dpi)
+            || height > scale(105, dpi)
+            || rect.bottom <= screen.top + 3
+            || rect.top >= screen.bottom - 3
+            || rect.right - rect.left < width
+        {
+            if IsWindowVisible(self.strip) != 0 {
+                ShowWindow(self.strip, SW_HIDE);
+            }
+            self.dismiss();
+            return;
+        }
+        let x = (rect.right - scale(self.offset.clamp(STRIP, 20000), dpi))
+            .clamp(rect.left, rect.right - width);
+        let dark = taskbar_dark_theme();
+        let old = bounds(self.strip);
+        let unplaced = old.right == old.left;
+        if dark != self.dark || unplaced {
+            self.dark = dark;
+            SetLayeredWindowAttributes(self.strip, self.key(), 235, LWA_COLORKEY | LWA_ALPHA);
+            InvalidateRect(self.strip, null(), 0);
+        }
+        // Never re-assert HWND_TOPMOST here: bumping an already-topmost window on every
+        // timer tick makes it fight Start menu / shell animations and visibly flicker.
+        if old.left != x
+            || old.top != rect.top
+            || old.right != x + width
+            || old.bottom != rect.bottom
+        {
+            SetWindowPos(
+                self.strip,
+                null_mut(),
+                x,
+                rect.top,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            self.dismiss();
+        } else if IsWindowVisible(self.strip) == 0 {
+            ShowWindow(self.strip, SW_SHOWNOACTIVATE);
+            self.refresh();
+        }
     }
 
     unsafe fn dismiss(&mut self) {
-        self.offsets = [0; 2];
+        self.offsets.clear();
+        self.card_scroll = 0;
         if self.tracking {
             KillTimer(self.owner, HOVER);
             self.tracking = false;
@@ -284,15 +484,17 @@ impl Bar {
             MonitorFromWindow(self.strip, MONITOR_DEFAULTTOPRIMARY),
             &mut info,
         );
-        let screen = info.rcMonitor;
-        let w = scale(CARD, dpi).min(screen.right - screen.left);
-        let h = scale(self.height, dpi);
-        let x = ((strip.left + strip.right - w) / 2).clamp(screen.left, screen.right - w);
-        let y = if strip.top - screen.top < h + gap {
-            strip.bottom + gap
-        } else {
+        let work = info.rcWork;
+        let w = scale(CARD, dpi).min(work.right - work.left);
+        let h = scale(self.height, dpi).min(work.bottom - work.top);
+        let x =
+            ((strip.left + strip.right - w) / 2).clamp(work.left, (work.right - w).max(work.left));
+        let y = if strip.top - work.top >= h + gap {
             strip.top - h - gap
-        };
+        } else {
+            strip.bottom + gap
+        }
+        .clamp(work.top, (work.bottom - h).max(work.top));
         SetWindowPos(
             self.card,
             HWND_TOPMOST,
@@ -305,7 +507,40 @@ impl Bar {
         InvalidateRect(self.card, null(), 0);
     }
 
-    pub(super) unsafe fn update_layout(&mut self, gpus: &[Gpu], show_all: bool) {
+    pub(super) unsafe fn update_layout(
+        &mut self,
+        hosts: &[String],
+        states: &HashMap<String, ServerState>,
+        show_all: bool,
+    ) {
+        self.rows.retain(|host, _| hosts.contains(host));
+        self.offsets.retain(|host, _| hosts.contains(host));
+        let mut blocks = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            let state = states.get(host);
+            let gpus = state.map(|s| s.gpus.as_slice()).unwrap_or(&[]);
+            if gpus.is_empty() {
+                self.rows.remove(host);
+                blocks.push(Vec::new());
+                continue;
+            }
+            let mut rows = [1usize; 2];
+            for (i, gpu) in gpus.iter().take(2).enumerate() {
+                let count = gpu.processes.as_ref().map_or(0, Vec::len);
+                rows[i] = process_rows(count, show_all);
+            }
+            self.rows.insert(host.clone(), rows);
+            let offsets = self.offsets.entry(host.clone()).or_insert([0; 2]);
+            for (i, offset) in offsets.iter_mut().enumerate() {
+                let count = gpus
+                    .get(i)
+                    .and_then(|gpu| gpu.processes.as_ref())
+                    .map_or(0, Vec::len);
+                *offset = (*offset).min(count.saturating_sub(rows[i]));
+            }
+            blocks.push((0..gpus.len().min(2)).map(|i| rows[i]).collect());
+        }
+        let (layout, content_height) = card_geometry(&blocks);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -316,58 +551,141 @@ impl Bar {
         );
         let dpi = GetDpiForWindow(self.strip).max(96) as i32;
         let available = (info.rcWork.bottom - info.rcWork.top) * 96 / dpi - 16;
-        let n = gpus.len().min(2);
-        let budget =
-            ((available - HEADER - 6 - 112 * n as i32) / ROW_HEIGHT).max(n as i32) as usize;
-        let mut counts = [0; 2];
-        for (i, gpu) in gpus.iter().take(2).enumerate() {
-            counts[i] = gpu.processes.as_ref().map_or(1, |p| p.len().max(1));
-        }
-        self.rows = visible_rows(counts, budget, show_all);
-        let height = HEADER
-            + 6
-            + self.rows[..n]
-                .iter()
-                .map(|rows| section_height(*rows))
-                .sum::<i32>()
-                .max(112);
-        if height != self.height {
-            self.height = height;
-            if IsWindowVisible(self.card) != 0 {
-                let dpi = GetDpiForWindow(self.strip).max(96);
-                self.show_card(bounds(self.strip), dpi, scale(5, dpi));
-            }
-        }
-        for (i, offset) in self.offsets.iter_mut().enumerate() {
-            let count = gpus
-                .get(i)
-                .and_then(|gpu| gpu.processes.as_ref())
-                .map_or(0, Vec::len);
-            *offset = (*offset).min(count.saturating_sub(self.rows[i]));
+        self.layout = layout;
+        self.content_height = content_height;
+        self.height = content_height
+            .min(available.max(HEADER + 100))
+            .max(HEADER + 100);
+        let max_scroll = self.max_scroll();
+        self.card_scroll = self.card_scroll.clamp(0, max_scroll);
+        if IsWindowVisible(self.card) != 0 {
+            let dpi = GetDpiForWindow(self.strip).max(96);
+            self.show_card(bounds(self.strip), dpi, scale(5, dpi));
         }
     }
 
-    unsafe fn browse(&mut self, gpus: &[Gpu], y: i32, delta: i32) {
-        let mut bottom = HEADER;
-        if y < HEADER {
+    pub(super) unsafe fn scroll_strip_server(
+        &mut self,
+        hosts: &[String],
+        wheel_delta: i32,
+    ) -> bool {
+        if hosts.len() <= 1 || wheel_delta == 0 {
+            return false;
+        }
+        const NOTCH: i32 = 120;
+        self.strip_wheel = (self.strip_wheel + wheel_delta).clamp(-1200, 1200);
+        let notches = self.strip_wheel / NOTCH;
+        if notches == 0 {
+            return false;
+        }
+        self.strip_wheel -= notches * NOTCH;
+        let Some(current) = resolve_strip_server(hosts, self.strip_server.as_deref()) else {
+            return false;
+        };
+        let next = step_strip_index(current, hosts.len(), -notches);
+        self.strip_server = Some(hosts[next].clone());
+        save_strip_server(&self.strip_server);
+        self.refresh();
+        true
+    }
+
+    pub(super) unsafe fn select_strip_server(&mut self, hosts: &[String], index: usize) {
+        let Some(host) = hosts.get(index) else {
+            return;
+        };
+        self.strip_wheel = 0;
+        self.strip_server = Some(host.clone());
+        save_strip_server(&self.strip_server);
+        self.refresh();
+    }
+
+    pub(super) fn strip_choices(&self, hosts: &[String]) -> Vec<(String, bool)> {
+        let current = resolve_strip_server(hosts, self.strip_server.as_deref());
+        hosts
+            .iter()
+            .enumerate()
+            .map(|(index, host)| (host.clone(), current == Some(index)))
+            .collect()
+    }
+
+    pub(super) fn strip_tooltip(
+        &self,
+        hosts: &[String],
+        states: &HashMap<String, ServerState>,
+        memory_percent: bool,
+    ) -> Option<String> {
+        let index = resolve_strip_server(hosts, self.strip_server.as_deref())?;
+        let host = &hosts[index];
+        let state = states.get(host);
+        let gpus = state.map(|s| s.gpus.as_slice()).unwrap_or(&[]);
+        let offline = state.is_some_and(|s| s.error.is_some());
+        let metric_name = if memory_percent {
+            "显存占用"
+        } else {
+            "利用率"
+        };
+        let metric = |i: usize| {
+            if offline {
+                None
+            } else {
+                gpus.get(i).and_then(|gpu| {
+                    if memory_percent {
+                        gpu.memory_percent()
+                    } else {
+                        gpu.utilization
+                    }
+                })
+            }
+        };
+        Some(format!(
+            "{TITLE} · {} {metric_name}  G0 {} / G1 {} · 滚轮切换服务器",
+            short_host_label(host),
+            percent(metric(0)),
+            percent(metric(1))
+        ))
+    }
+
+    fn max_scroll(&self) -> i32 {
+        (self.content_height - self.height).max(0)
+    }
+
+    fn scroll_card(&mut self, wheel_delta: i32) {
+        if self.max_scroll() == 0 || wheel_delta == 0 {
             return;
         }
-        let Some(index) = self.rows.iter().take(gpus.len()).position(|rows| {
-            bottom += section_height(*rows);
-            y < bottom
-        }) else {
+        self.card_scroll = (self.card_scroll - wheel_delta * 2 / 3).clamp(0, self.max_scroll());
+        unsafe { InvalidateRect(self.card, null(), 0) };
+    }
+
+    fn gpu_at(&self, view_y: i32) -> Option<(usize, usize)> {
+        if view_y < HEADER {
+            return None;
+        }
+        let content_y = view_y + self.card_scroll;
+        for (host_index, server) in self.layout.iter().enumerate() {
+            for slot in &server.slots {
+                if content_y >= slot.y && content_y < slot.y + slot.height - 4 {
+                    return Some((host_index, slot.index));
+                }
+            }
+        }
+        None
+    }
+
+    unsafe fn browse(&mut self, host: &str, gpu_index: usize, gpus: &[Gpu], delta: i32) {
+        let Some(rows) = self.rows.get(host).map(|r| r[gpu_index]) else {
             return;
         };
-        let Some(items) = gpus.get(index).and_then(|gpu| gpu.processes.as_ref()) else {
+        let Some(items) = gpus.get(gpu_index).and_then(|gpu| gpu.processes.as_ref()) else {
             return;
         };
-        let last = items.len().saturating_sub(self.rows[index]);
-        let offset = &mut self.offsets[index];
+        let last = items.len().saturating_sub(rows);
+        let offset = &mut self.offsets.entry(host.to_owned()).or_insert([0; 2])[gpu_index];
         *offset = if delta == 0 {
             if *offset >= last {
                 0
             } else {
-                (*offset + self.rows[index]).min(last)
+                (*offset + rows).min(last)
             }
         } else if delta > 0 {
             offset.saturating_sub(1)
@@ -423,6 +741,16 @@ impl Bar {
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_MOUSEWHEEL if with_app(|app| app.bar.strip == hwnd).unwrap_or(false) => {
+            let delta = (w >> 16) as i16 as i32;
+            with_app(|app| {
+                if app.bar.scroll_strip_server(&app.config.hosts, delta) {
+                    if app.tray_available {
+                        app.tray(app.bar.owner, NIM_MODIFY);
+                    }
+                }
+            });
+        }
         WM_MOUSEWHEEL | WM_LBUTTONUP if with_app(|app| app.bar.card == hwnd).unwrap_or(false) => {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             let mut y = (l >> 16) as i16 as i32;
@@ -431,23 +759,34 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             let x = (l as u16 as i32) * 96 / dpi;
             let y = y * 96 / dpi;
-            if msg == WM_LBUTTONUP && y < HEADER {
+            if msg == WM_LBUTTONUP && (10..=48).contains(&y) && x >= 298 {
                 if x >= 338 {
                     if let Some(owner) = with_app(|app| app.bar.owner) {
                         tray_menu(owner);
                     }
-                } else if x >= 298 {
+                } else {
                     with_app(|app| {
                         PostMessageW(app.bar.owner, WM_COMMAND, REFRESH, 0);
                     });
                 }
-            } else {
-                let delta = if msg == WM_MOUSEWHEEL {
+            } else if y >= HEADER {
+                let wheel_delta = if msg == WM_MOUSEWHEEL {
                     (w >> 16) as i16 as i32
                 } else {
                     0
                 };
-                with_app(|app| app.bar.browse(&app.gpus, y, delta));
+                with_app(|app| {
+                    let target = app.bar.gpu_at(y);
+                    if msg == WM_MOUSEWHEEL && app.bar.max_scroll() > 0 {
+                        app.bar.scroll_card(wheel_delta);
+                    } else if let Some((host_index, gpu_index)) = target {
+                        if let Some(host) = app.config.hosts.get(host_index).cloned() {
+                            if let Some(state) = app.states.get(&host) {
+                                app.bar.browse(&host, gpu_index, &state.gpus, wheel_delta);
+                            }
+                        }
+                    }
+                });
             }
         }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED => {
@@ -498,45 +837,12 @@ unsafe fn paint(hwnd: HWND, target: HDC, app: &App) {
         number: font(13, 400, "Consolas", dpi),
     };
     if strip {
-        let h = r.bottom * 96 / dpi as i32;
-        // Keep the spaces between glyphs clickable on the layered window.
-        let fill = if app.bar.dark {
-            rgb(43, 46, 53)
-        } else {
-            rgb(228, 238, 243)
-        };
-        c.shape(BoxRect(0, (h - 26) / 2, STRIP, 26), 12, fill, fill);
-        for i in 0..2 {
-            let x = 7 + i as i32 * 71;
-            let ink = if app.bar.dark { WHITE } else { INK };
-            let accent = match (i, app.bar.dark) {
-                (0, false) => VIOLET,
-                (0, true) => rgb(184, 166, 255),
-                (_, true) => rgb(96, 226, 209),
-                _ => AQUA,
-            };
-            let gpu = app.gpus.get(i);
-            let index = gpu.map_or(i as u32, |g| g.index);
-            let util = if app.error.is_some() {
-                None
-            } else {
-                gpu.and_then(|g| g.utilization)
-            };
-            c.text(
-                &format!("G{index}"),
-                BoxRect(x, 0, 24, h),
-                accent,
-                c.bold,
-                DT_SINGLELINE | DT_VCENTER,
-            );
-            c.text(
-                &percent(util),
-                BoxRect(x + 23, 0, 40, h),
-                ink,
-                c.body,
-                DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
-            );
-        }
+        paint_strip(
+            &c,
+            app,
+            r.right * 96 / dpi as i32,
+            r.bottom * 96 / dpi as i32,
+        );
     } else {
         detail(&c, app);
     }
@@ -549,134 +855,317 @@ unsafe fn paint(hwnd: HWND, target: HDC, app: &App) {
     DeleteDC(dc);
 }
 
-unsafe fn detail(c: &Canvas, app: &App) {
+unsafe fn paint_strip(c: &Canvas, app: &App, w: i32, h: i32) {
     let row = DT_SINGLELINE | DT_VCENTER;
-    let status = if app.error.is_some() {
-        RED
-    } else if app.connecting {
-        ORANGE
+    // Keep the spaces between glyphs clickable on the layered window.
+    let fill = if app.bar.dark {
+        rgb(43, 46, 53)
     } else {
-        GREEN
+        rgb(228, 238, 243)
     };
-    c.shape(BoxRect(18, 19, 8, 8), 8, status, status);
+    let ink = if app.bar.dark { WHITE } else { INK };
+    let muted = if app.bar.dark {
+        rgb(196, 204, 218)
+    } else {
+        GREY
+    };
+    let accent = |i: usize| match (i, app.bar.dark) {
+        (0, false) => VIOLET,
+        (0, true) => rgb(184, 166, 255),
+        (_, true) => rgb(96, 226, 209),
+        _ => AQUA,
+    };
+
+    let top = (h - 32) / 2;
+    c.shape(BoxRect(0, top, w, 32), 14, fill, fill);
+
+    let hosts = &app.config.hosts;
+    let current = resolve_strip_server(hosts, app.bar.strip_server.as_deref());
+    let host = current.and_then(|index| hosts.get(index));
+    let state = host.and_then(|name| app.states.get(name));
+    let offline = state.is_some_and(|s| s.error.is_some());
+    let gpus = state.map(|s| s.gpus.as_slice()).unwrap_or(&[]);
+
+    let memory_mode = app.config.memory_percent;
+    let host_label = host
+        .map(|name| short_host_label(name))
+        .unwrap_or("未配置服务器");
     c.text(
-        &app.config.host,
-        BoxRect(34, 9, 254, 25),
-        INK,
-        c.bold,
+        host_label,
+        BoxRect(
+            if host.is_some() { 20 } else { 10 },
+            top + 2,
+            if memory_mode { 74 } else { 112 },
+            13,
+        ),
+        muted,
+        c.title,
         row | DT_END_ELLIPSIS,
     );
-    let state = if app.error.is_some() {
-        if app.updated.is_empty() {
-            "连接失败 · 正在重试".into()
+    if memory_mode {
+        let badge_bg = if app.bar.dark {
+            rgb(58, 54, 88)
         } else {
-            format!("已离线 · 上次更新 {}", app.updated)
+            rgb(226, 221, 250)
+        };
+        let badge_ink = if app.bar.dark {
+            rgb(184, 166, 255)
+        } else {
+            VIOLET
+        };
+        c.shape(BoxRect(97, top + 1, 32, 15), 7, badge_bg, badge_bg);
+        c.text(
+            "显存",
+            BoxRect(97, top + 1, 32, 15),
+            badge_ink,
+            c.title,
+            row | DT_CENTER,
+        );
+    }
+    if let Some(index) = current {
+        let dot = if offline { RED } else { GREEN };
+        c.shape(BoxRect(10, top + 5, 6, 6), 6, dot, dot);
+        if hosts.len() > 1 {
+            c.text(
+                &format!("{}/{}", index + 1, hosts.len()),
+                BoxRect(134, top + 2, 32, 13),
+                muted,
+                c.title,
+                row | DT_RIGHT,
+            );
         }
-    } else if app.connecting {
-        "正在刷新…".into()
-    } else {
-        format!(
-            "更新于 {}     ·     每 {} 秒刷新",
-            app.updated, app.config.seconds
-        )
-    };
-    c.text(&state, BoxRect(34, 32, 260, 19), GREY, c.title, row);
+    }
+
+    // Show the selected server's G0 and G1 side by side with the chosen metric.
+    let label_x = [10, 96];
+    for i in 0..2 {
+        let x = label_x[i];
+        let gpu = gpus.get(i);
+        let index = gpu.map_or(i as u32, |g| g.index);
+        let util = if offline {
+            None
+        } else {
+            gpu.and_then(|g| {
+                if memory_mode {
+                    g.memory_percent()
+                } else {
+                    g.utilization
+                }
+            })
+        };
+        c.text(
+            &format!("G{index}"),
+            BoxRect(x, top + 14, 27, 16),
+            if offline { GREY } else { accent(i) },
+            c.bold,
+            row,
+        );
+        c.text(
+            &percent(util),
+            BoxRect(x + 27, top + 14, 41, 16),
+            if offline { muted } else { ink },
+            c.body,
+            row | DT_RIGHT,
+        );
+    }
+}
+
+unsafe fn detail(c: &Canvas, app: &App) {
+    let row = DT_SINGLELINE | DT_VCENTER;
+    let zh_bold = font(14, 600, "Microsoft YaHei UI", c.dpi);
+    c.text(
+        &format!("全部服务器（{}）", app.config.hosts.len()),
+        BoxRect(18, 7, 272, 25),
+        INK,
+        zh_bold,
+        row,
+    );
+    c.text(
+        &format!(
+            "每 {} 秒刷新 · 滚轮浏览，点击显卡区翻页",
+            app.config.seconds
+        ),
+        BoxRect(18, 32, 276, 19),
+        GREY,
+        c.title,
+        row,
+    );
     let icons = font(15, 400, "Segoe Fluent Icons", c.dpi);
     for (x, glyph) in [(300, "\u{E72C}"), (340, "\u{E712}")] {
         c.shape(BoxRect(x, 14, 32, 32), 14, WHITE, LINE);
         c.text(glyph, BoxRect(x, 14, 32, 32), INK, icons, row | DT_CENTER);
     }
-    if app.gpus.is_empty() {
-        let message = app.error.as_deref().unwrap_or("正在读取显卡状态…");
+
+    let saved = SaveDC(c.dc);
+    let bottom_px = scale(app.bar.height, c.dpi);
+    IntersectClipRect(
+        c.dc,
+        0,
+        scale(HEADER - 4, c.dpi),
+        scale(CARD, c.dpi),
+        bottom_px,
+    );
+    let scroll = app.bar.card_scroll;
+    for (server_index, geo) in app.bar.layout.iter().enumerate() {
+        let Some(host) = app.config.hosts.get(server_index) else {
+            continue;
+        };
+        let state = app.states.get(host);
+        let is_error = state.is_some_and(|s| s.error.is_some());
+        let is_connecting = state.map_or(true, |s| s.connecting);
+        let updated = state.map(|s| s.updated.as_str()).unwrap_or("");
+        let error_message = state.and_then(|s| s.error.as_deref());
+        let status = if is_error {
+            RED
+        } else if is_connecting {
+            ORANGE
+        } else {
+            GREEN
+        };
+        let sy = geo.header_y - scroll;
+        c.shape(BoxRect(18, sy + 8, 8, 8), 8, status, status);
         c.text(
-            message,
-            BoxRect(22, HEADER + 10, 346, 84),
-            GREY,
-            c.body,
-            DT_WORDBREAK | DT_END_ELLIPSIS,
-        );
-    }
-    let mut y = HEADER;
-    for (index, gpu) in app.gpus.iter().take(2).enumerate() {
-        let rows = app.bar.rows[index];
-        let height = section_height(rows);
-        c.shape(
-            BoxRect(12, y, 366, height - 8),
-            18,
-            WHITE,
-            rgb(229, 232, 239),
-        );
-        c.text(
-            &format!("GPU {}", gpu.index),
-            BoxRect(26, y + 9, 56, 22),
-            GREY,
-            c.number,
-            row,
-        );
-        c.text(
-            &gpu.name,
-            BoxRect(82, y + 9, 210, 22),
+            host,
+            BoxRect(32, sy - 1, 344, 25),
             INK,
             c.bold,
             row | DT_END_ELLIPSIS,
         );
-        let accent = if app.error.is_some() {
-            GREY
+        let status_line = if is_error {
+            if updated.is_empty() {
+                "连接失败 · 正在重试".into()
+            } else {
+                format!("已离线 · 上次更新 {updated}")
+            }
+        } else if is_connecting && updated.is_empty() {
+            "正在刷新…".into()
+        } else if is_connecting {
+            format!("正在刷新 · 上次更新 {updated}")
         } else {
-            load_color(gpu.utilization)
+            format!("更新于 {updated}   ·   每 {} 秒刷新", app.config.seconds)
         };
         c.text(
-            &percent(gpu.utilization),
-            BoxRect(298, y + 9, 66, 22),
-            INK,
-            c.bold,
-            row | DT_RIGHT,
+            &status_line,
+            BoxRect(32, sy + 23, 344, 19),
+            GREY,
+            c.title,
+            row,
         );
-        c.shape(BoxRect(26, y + 36, 338, 6), 6, LINE, LINE);
-        let filled = (338 * gpu.utilization.unwrap_or(0) as i32 + 50) / 100;
-        if filled > 0 {
-            c.shape(BoxRect(26, y + 36, filled, 6), 6, accent, accent);
-        }
-        let memory = match (gpu.used_mib, gpu.total_mib) {
-            (Some(used), Some(total)) => format!(
-                "{:.1} / {:.1} GiB",
-                used as f64 / 1024.,
-                total as f64 / 1024.
-            ),
-            _ => "—".into(),
-        };
-        let temp = gpu
-            .temperature
-            .map(|v| format!("{v} °C"))
-            .unwrap_or("—".into());
-        let power = gpu.watts.map(|v| format!("{v:.0} W")).unwrap_or("—".into());
-        for (x, width, glyph, label) in [
-            (26, 154, "\u{E964}", memory),
-            (184, 88, "", temp),
-            (278, 88, "\u{E945}", power),
-        ] {
-            if glyph.is_empty() {
-                c.shape(BoxRect(x + 5, y + 51, 6, 13), 6, GREY, GREY);
-                c.shape(BoxRect(x + 3, y + 58, 10, 10), 10, GREY, GREY);
-                c.shape(BoxRect(x + 6, y + 52, 4, 11), 4, WHITE, WHITE);
-                c.shape(BoxRect(x + 4, y + 59, 8, 8), 8, WHITE, WHITE);
-                c.shape(BoxRect(x + 7, y + 56, 2, 8), 2, GREY, GREY);
-                c.shape(BoxRect(x + 6, y + 61, 4, 4), 4, GREY, GREY);
-            } else {
-                c.text(glyph, BoxRect(x, y + 48, 20, 22), GREY, icons, row);
-            }
+
+        if let Some((my, mh)) = geo.message {
+            let my = my - scroll;
+            c.shape(BoxRect(12, my, 366, mh - 8), 18, WHITE, rgb(229, 232, 239));
+            let message = error_message.unwrap_or("正在读取显卡状态…");
             c.text(
-                &label,
-                BoxRect(x + 22, y + 48, width - 22, 22),
-                GREY,
+                message,
+                BoxRect(26, my + 10, 338, mh - 22),
+                if is_error { RED } else { GREY },
                 c.body,
-                row,
+                DT_WORDBREAK,
             );
         }
-        c.shape(BoxRect(26, y + 74, 338, 1), 0, LINE, LINE);
-        draw_processes(c, gpu, y, app.bar.offsets[index], rows);
-        y += height;
+        let gpus = state.map(|s| s.gpus.as_slice()).unwrap_or(&[]);
+        for slot in &geo.slots {
+            let Some(gpu) = gpus.get(slot.index) else {
+                continue;
+            };
+            let y = slot.y - scroll;
+            let rows = slot.rows;
+            let height = slot.height;
+            c.shape(
+                BoxRect(12, y, 366, height - 8),
+                18,
+                WHITE,
+                rgb(229, 232, 239),
+            );
+            c.text(
+                &format!("GPU {}", gpu.index),
+                BoxRect(26, y + 9, 56, 22),
+                GREY,
+                c.number,
+                row,
+            );
+            c.text(
+                &gpu.name,
+                BoxRect(82, y + 9, 210, 22),
+                INK,
+                c.bold,
+                row | DT_END_ELLIPSIS,
+            );
+            let accent = if is_error {
+                GREY
+            } else {
+                load_color(gpu.utilization)
+            };
+            c.text(
+                &percent(gpu.utilization),
+                BoxRect(298, y + 9, 66, 22),
+                INK,
+                c.bold,
+                row | DT_RIGHT,
+            );
+            c.shape(BoxRect(26, y + 36, 338, 6), 6, LINE, LINE);
+            let filled = (338 * gpu.utilization.unwrap_or(0) as i32 + 50) / 100;
+            if filled > 0 {
+                c.shape(BoxRect(26, y + 36, filled, 6), 6, accent, accent);
+            }
+            let memory = match (gpu.used_mib, gpu.total_mib) {
+                (Some(used), Some(total)) => format!(
+                    "{:.1} / {:.1} GiB",
+                    used as f64 / 1024.,
+                    total as f64 / 1024.
+                ),
+                _ => "—".into(),
+            };
+            let temp = gpu
+                .temperature
+                .map(|v| format!("{v} °C"))
+                .unwrap_or("—".into());
+            let power = gpu.watts.map(|v| format!("{v:.0} W")).unwrap_or("—".into());
+            for (x, width, glyph, label) in [
+                (26, 154, "\u{E964}", memory),
+                (184, 88, "", temp),
+                (278, 88, "\u{E945}", power),
+            ] {
+                if glyph.is_empty() {
+                    c.shape(BoxRect(x + 5, y + 51, 6, 13), 6, GREY, GREY);
+                    c.shape(BoxRect(x + 3, y + 58, 10, 10), 10, GREY, GREY);
+                    c.shape(BoxRect(x + 6, y + 52, 4, 11), 4, WHITE, WHITE);
+                    c.shape(BoxRect(x + 4, y + 59, 8, 8), 8, WHITE, WHITE);
+                    c.shape(BoxRect(x + 7, y + 56, 2, 8), 2, GREY, GREY);
+                    c.shape(BoxRect(x + 6, y + 61, 4, 4), 4, GREY, GREY);
+                } else {
+                    c.text(glyph, BoxRect(x, y + 48, 20, 22), GREY, icons, row);
+                }
+                c.text(
+                    &label,
+                    BoxRect(x + 22, y + 48, width - 22, 22),
+                    GREY,
+                    c.body,
+                    row,
+                );
+            }
+            c.shape(BoxRect(26, y + 74, 338, 1), 0, LINE, LINE);
+            let offset = app
+                .bar
+                .offsets
+                .get(host.as_str())
+                .map_or(0, |offsets| offsets[slot.index]);
+            draw_processes(c, gpu, y, offset, rows);
+        }
     }
+    RestoreDC(c.dc, saved);
+
+    let max_scroll = app.bar.max_scroll();
+    if max_scroll > 0 {
+        let track_top = HEADER + 4;
+        let track_h = (app.bar.height - track_top - 8).max(20);
+        let thumb_h = ((track_h * app.bar.height) / app.bar.content_height).clamp(24, track_h);
+        let thumb_y = track_top + (track_h - thumb_h) * scroll.clamp(0, max_scroll) / max_scroll;
+        c.shape(BoxRect(383, track_top, 3, track_h), 3, LINE, LINE);
+        c.shape(BoxRect(383, thumb_y, 3, thumb_h), 3, BLUE, BLUE);
+    }
+    DeleteObject(zh_bold);
     DeleteObject(icons);
 }
 
